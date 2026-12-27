@@ -15,17 +15,17 @@ import (
 	"github.com/Auchrio/opennews-toolkit/internal/media"
 )
 
-func (s *Server) serveProxy(w http.ResponseWriter, r *http.Request, rel string) {
+func (s *Server) serveProxy(host *sourceHost, w http.ResponseWriter, r *http.Request, rel string) {
 	if rel == "manifest.json" {
-		s.serveProxyManifest(w, r)
+		s.serveProxyManifest(host, w, r)
 		return
 	}
 	if strings.HasSuffix(rel, ".encrypted") {
-		s.serveProxyEncrypted(w, r, rel)
+		s.serveProxyEncrypted(host, w, r, rel)
 		return
 	}
 	if s.cfg.AllowPlaintext {
-		s.servePlain(w, r, rel)
+		s.servePlain(host, w, r, rel)
 		return
 	}
 	http.NotFound(w, r)
@@ -73,8 +73,8 @@ func writeJSONResponse(w http.ResponseWriter, r *http.Request, data []byte) {
 
 // proxyManifestBytes produces the manifest response body with rewritten
 // .encrypted references.
-func (s *Server) proxyManifestBytes() ([]byte, error) {
-	data, err := fs.ReadFile(s.fsys, "manifest.json")
+func (s *Server) proxyManifestBytes(host *sourceHost) ([]byte, error) {
+	data, err := fs.ReadFile(host.fsys, "manifest.json")
 	if err != nil {
 		return nil, err
 	}
@@ -116,15 +116,15 @@ func stripQuery(ref string) string {
 	return ref
 }
 
-func (s *Server) serveProxyManifest(w http.ResponseWriter, r *http.Request) {
-	plain, err := s.proxyManifestBytes()
+func (s *Server) serveProxyManifest(host *sourceHost, w http.ResponseWriter, r *http.Request) {
+	plain, err := s.proxyManifestBytes(host)
 	if err != nil {
 		http.Error(w, "manifest unavailable", http.StatusInternalServerError)
 		return
 	}
 	var body []byte
 	if s.cfg.EncryptManifest {
-		key := "manifest|" + hashHex(plain) + "|" + s.keyFingerprint + "|enc"
+		key := "manifest|" + host.name + "|" + hashHex(plain) + "|" + host.keyFingerprint + "|enc"
 		if !s.cfg.NoCache {
 			if cached, ok := s.cache.Get(key); ok {
 				writeJSONResponse(w, r, cached)
@@ -132,7 +132,7 @@ func (s *Server) serveProxyManifest(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		s.sem <- struct{}{}
-		env, encErr := envelope.Encrypt(s.cfg.Passphrase, plain, "")
+		env, encErr := envelope.Encrypt(host.passphrase, plain, "")
 		<-s.sem
 		if encErr != nil {
 			http.Error(w, "encryption failed", http.StatusInternalServerError)
@@ -157,13 +157,13 @@ func hashHex(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func (s *Server) serveProxyEncrypted(w http.ResponseWriter, r *http.Request, rel string) {
+func (s *Server) serveProxyEncrypted(host *sourceHost, w http.ResponseWriter, r *http.Request, rel string) {
 	stripped := strings.TrimSuffix(rel, ".encrypted")
 	if stripped == "" {
 		http.NotFound(w, r)
 		return
 	}
-	f, err := s.fsys.Open(stripped)
+	f, err := host.fsys.Open(stripped)
 	if err != nil {
 		http.NotFound(w, r)
 		return
@@ -208,7 +208,7 @@ func (s *Server) serveProxyEncrypted(w http.ResponseWriter, r *http.Request, rel
 		}
 	}
 
-	key := fmt.Sprintf("file|%s|%s|%s|%t", stripped, hashHex(data), s.keyFingerprint, s.cfg.EncryptRemote)
+	key := fmt.Sprintf("file|%s|%s|%s|%s|%t", host.name, stripped, hashHex(data), host.keyFingerprint, s.cfg.EncryptRemote)
 	if !s.cfg.NoCache {
 		if cached, ok := s.cache.Get(key); ok {
 			writeJSONResponse(w, r, cached)
@@ -217,7 +217,7 @@ func (s *Server) serveProxyEncrypted(w http.ResponseWriter, r *http.Request, rel
 	}
 
 	s.sem <- struct{}{}
-	env, err := envelope.Encrypt(s.cfg.Passphrase, plaintext, mediaType)
+	env, err := envelope.Encrypt(host.passphrase, plaintext, mediaType)
 	<-s.sem
 	if err != nil {
 		http.Error(w, "encryption failed", http.StatusInternalServerError)

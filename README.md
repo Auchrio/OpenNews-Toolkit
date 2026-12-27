@@ -169,6 +169,45 @@ onkit serve ./source --mode proxy --addr :8080 \
   strings), `--tls-cert`, `--tls-key`.
 - Graceful shutdown on SIGINT/SIGTERM; request read/write/idle timeouts are set.
 
+#### Hosting multiple sources
+
+A directory that has no `manifest.json` of its own but contains immediate
+subdirectories that each have one is hosted as a **multi-source root**. Every
+sub-source is mounted under its directory name in all three modes:
+
+```text
+collection/
+  daily-example/manifest.json
+  weekly-review/manifest.json
+```
+
+```sh
+onkit serve ./collection --mode proxy --addr :8080 \
+  --key-env OPENNEWS_SOURCE_KEY --encrypt-manifest
+
+# GET http://localhost:8080/                              -> JSON index
+# GET http://localhost:8080/daily-example/manifest.json
+# GET http://localhost:8080/weekly-review/manifest.json
+```
+
+- Relative references inside each sub-source resolve against that sub-source's
+  manifest URL (`/daily-example/manifest.json`), so
+  `./stories/x.html.encrypted` maps to `/daily-example/stories/x.html.encrypted`.
+- `GET /` returns a JSON index of hosted sources:
+  `{"sources":[{"name":"daily-example","manifest":"/daily-example/manifest.json","manifestEncrypted":true}]}`.
+- Unknown source prefixes, paths without a source prefix, and traversal
+  attempts return `404`.
+- One passphrase applies to every sub-source by default. To use different keys:
+  - with `--key-env NAME`, per-source overrides are read from `NAME_<SOURCE>`
+    variables (upper-cased, non-alphanumeric characters replaced with `_`),
+    falling back to `NAME` — e.g. `OPENNEWS_SOURCE_KEY_BETA` overrides
+    `OPENNEWS_SOURCE_KEY` for `beta/`;
+  - with `--key-file PATH`, pointing `PATH` at a directory reads one file per
+    source named after the source (`<PATH>/beta`);
+  - `--key-stdin` and `--key` apply one passphrase to every source.
+- In `encrypted` mode `--verify-key` verifies every sub-source with its
+  passphrase.
+
 The reader needs the same passphrase to decrypt. Distribute it out of band;
 never put it in a plaintext manifest. Use HTTPS at the edge even for encrypted
 content.
@@ -192,6 +231,13 @@ The default command is:
 ```text
 onkit serve /source --mode proxy --addr :8080 --encrypt-manifest --key-env OPENNEWS_SOURCE_KEY
 ```
+
+Mounting a multi-source root (a directory of source subdirectories) at
+`/source` works with the same command: each subdirectory is served at
+`/<subdir>/manifest.json` and `/` returns the source index (see
+[Hosting multiple sources](#hosting-multiple-sources)); per-source keys can be
+supplied with `OPENNEWS_SOURCE_KEY_<SOURCE>` variables such as
+`OPENNEWS_SOURCE_KEY_DAILY_EXAMPLE`.
 
 To serve a pre-encrypted publish directory instead, override the command:
 

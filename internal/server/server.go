@@ -6,11 +6,13 @@ import (
 	"container/list"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"io/fs"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -47,7 +49,10 @@ type Config struct {
 	// Passphrase is required in proxy mode and used for --verify-key or
 	// encrypted manifests in encrypted mode.
 	Passphrase string
-	VerifyKey  bool
+	// Passphrases optionally overrides Passphrase per sub-source when hosting
+	// a multi-source root, keyed by sub-directory name.
+	Passphrases map[string]string
+	VerifyKey   bool
 
 	EncryptManifest bool // proxy: encrypt manifest.json responses
 	AllowPlaintext  bool // proxy: serve plaintext paths for debugging
@@ -61,14 +66,71 @@ type Config struct {
 	LogWriter       io.Writer
 }
 
-// Server is an http.Handler hosting an OpenNews source.
-type Server struct {
-	cfg            Config
+// sourceHost is one hosted OpenNews source directory.
+type sourceHost struct {
+	name           string // empty for a single-source root
+	root           string
 	fsys           fs.FS
-	sem            chan struct{}
-	cache          *lruCache
+	passphrase     string
 	keyFingerprint string
-	logger         *log.Logger
+}
+
+func keyFingerprint(passphrase string) string {
+	if passphrase == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("opennews-onkit-key-fingerprint:" + passphrase))
+	return hex.EncodeToString(sum[:8])
+}
+
+// Server is an http.Handler hosting one OpenNews source or a multi-source root.
+type Server struct {
+	cfg     Config
+	single  *sourceHost
+	sources map[string]*sourceHost
+	order   []string
+	multi   bool
+	sem     chan struct{}
+	cache   *lruCache
+	logger  *log.Logger
+}
+
+// DiscoverSources reports whether root is a single-source directory (it
+// contains manifest.json) or a multi-source root whose immediate
+// subdirectories each contain a manifest.json. For multi-source roots it
+// returns the sorted sub-directory names.
+func DiscoverSources(root string) (names []string, multi bool, err error) {
+	rootAbs, err := filepath.Abs(root)
+	if err != nil {
+		return nil, false, err
+	}
+	info, err := os.Stat(rootAbs)
+	if err != nil {
+		return nil, false, fmt.Errorf("source root: %w", err)
+	}
+	if !info.IsDir() {
+		return nil, false, fmt.Errorf("source root %s is not a directory", rootAbs)
+	}
+	if mInfo, err := os.Stat(filepath.Join(rootAbs, "manifest.json")); err == nil && !mInfo.IsDir() {
+		return nil, false, nil
+	}
+	entries, err := os.ReadDir(rootAbs)
+	if err != nil {
+		return nil, false, err
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+		mp := filepath.Join(rootAbs, entry.Name(), "manifest.json")
+		if mInfo, err := os.Stat(mp); err == nil && !mInfo.IsDir() {
+			names = append(names, entry.Name())
+		}
+	}
+	if len(names) == 0 {
+		return nil, false, fmt.Errorf("no manifest.json found in %s or its immediate subdirectories", rootAbs)
+	}
+	return names, true, nil
 }
 
 // New validates cfg and prepares a server.
@@ -87,14 +149,6 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	info, err := os.Stat(rootAbs)
-	if err != nil {
-		return nil, fmt.Errorf("source root: %w", err)
-	}
-	if !info.IsDir() {
-		return nil, fmt.Errorf("source root %s is not a directory", rootAbs)
-	}
-	cfg.Root = rootAbs
 	if cfg.MaxFileSize <= 0 {
 		cfg.MaxFileSize = defaultMaxFileSize
 	}
@@ -108,78 +162,120 @@ func New(cfg Config) (*Server, error) {
 		cfg.LogWriter = os.Stderr
 	}
 
-	fsys := os.DirFS(rootAbs)
-	manifestData, err := fs.ReadFile(fsys, "manifest.json")
+	names, multi, err := DiscoverSources(rootAbs)
 	if err != nil {
-		return nil, fmt.Errorf("manifest.json is not readable: %w", err)
+		return nil, err
 	}
+	cfg.Root = rootAbs
 
 	s := &Server{
-		cfg:    cfg,
-		fsys:   fsys,
-		sem:    make(chan struct{}, runtime.GOMAXPROCS(0)),
-		cache:  newLRUCache(cfg.CacheEntries, cfg.CacheBytes),
-		logger: log.New(cfg.LogWriter, "onkit serve: ", log.LstdFlags),
+		cfg:     cfg,
+		sources: make(map[string]*sourceHost),
+		sem:     make(chan struct{}, runtime.GOMAXPROCS(0)),
+		cache:   newLRUCache(cfg.CacheEntries, cfg.CacheBytes),
+		logger:  log.New(cfg.LogWriter, "onkit serve: ", log.LstdFlags),
 	}
-	if cfg.Passphrase != "" {
-		sum := sha256.Sum256([]byte("opennews-onkit-key-fingerprint:" + cfg.Passphrase))
-		s.keyFingerprint = hex.EncodeToString(sum[:8])
+	makeHost := func(name string) *sourceHost {
+		dir := rootAbs
+		if name != "" {
+			dir = filepath.Join(rootAbs, name)
+		}
+		pass := cfg.Passphrase
+		if override, ok := cfg.Passphrases[name]; ok && override != "" {
+			pass = override
+		}
+		return &sourceHost{
+			name:           name,
+			root:           dir,
+			fsys:           os.DirFS(dir),
+			passphrase:     pass,
+			keyFingerprint: keyFingerprint(pass),
+		}
 	}
 
-	switch cfg.Mode {
-	case ModeEncrypted:
-		verifyManifest := func(data []byte) error {
-			m, err := manifest.Parse(data)
-			if err != nil {
-				return err
-			}
-			for _, st := range m.Stories {
-				if err := checkRefExists(fsys, st.Link, "story"); err != nil {
-					return err
-				}
-				if st.Thumbnail != "" {
-					if err := checkRefExists(fsys, st.Thumbnail, "thumbnail"); err != nil {
-						return err
-					}
-				}
-			}
-			return nil
+	var hosts []*sourceHost
+	if multi {
+		s.multi = true
+		s.order = names
+		for _, name := range names {
+			host := makeHost(name)
+			s.sources[name] = host
+			hosts = append(hosts, host)
 		}
-		if envelope.IsEnvelope(manifestData) {
-			if cfg.Passphrase != "" {
-				plain, _, err := envelope.ParseAndDecrypt(cfg.Passphrase, manifestData)
-				if err != nil {
-					return nil, fmt.Errorf("verify encrypted manifest: %w", err)
-				}
-				if err := verifyManifest(plain); err != nil {
-					return nil, fmt.Errorf("manifest validation: %w", err)
-				}
+	} else {
+		s.single = makeHost("")
+		hosts = append(hosts, s.single)
+	}
+
+	for _, host := range hosts {
+		if err := s.validateHost(host); err != nil {
+			if host.name != "" {
+				return nil, fmt.Errorf("source %q: %w", host.name, err)
 			}
-		} else {
-			if err := verifyManifest(manifestData); err != nil {
-				return nil, fmt.Errorf("manifest validation: %w", err)
-			}
-		}
-		if cfg.VerifyKey {
-			if cfg.Passphrase == "" {
-				return nil, fmt.Errorf("--verify-key requires a passphrase")
-			}
-			if err := s.verifyEncryptedKey(); err != nil {
-				return nil, err
-			}
-		}
-	case ModeProxy:
-		if cfg.Passphrase == "" {
-			return nil, fmt.Errorf("proxy mode requires a passphrase (use --key-env, --key-file, or --key-stdin)")
-		}
-		if envelope.IsEnvelope(manifestData) {
-			return nil, fmt.Errorf("proxy mode requires a plaintext manifest.json on disk")
-		}
-		if _, err := manifest.Parse(manifestData); err != nil {
-			return nil, fmt.Errorf("manifest validation: %w", err)
+			return nil, err
 		}
 	}
 	return s, nil
+}
+
+func (s *Server) validateHost(host *sourceHost) error {
+	manifestData, err := fs.ReadFile(host.fsys, "manifest.json")
+	if err != nil {
+		return fmt.Errorf("manifest.json is not readable: %w", err)
+	}
+	switch s.cfg.Mode {
+	case ModeEncrypted:
+		if envelope.IsEnvelope(manifestData) {
+			if host.passphrase != "" {
+				plain, _, err := envelope.ParseAndDecrypt(host.passphrase, manifestData)
+				if err != nil {
+					return fmt.Errorf("verify encrypted manifest: %w", err)
+				}
+				if err := verifyManifestRefs(host.fsys, plain); err != nil {
+					return fmt.Errorf("manifest validation: %w", err)
+				}
+			}
+		} else if err := verifyManifestRefs(host.fsys, manifestData); err != nil {
+			return fmt.Errorf("manifest validation: %w", err)
+		}
+		if s.cfg.VerifyKey {
+			if host.passphrase == "" {
+				return fmt.Errorf("--verify-key requires a passphrase")
+			}
+			if err := verifyEncryptedKey(host); err != nil {
+				return err
+			}
+		}
+	case ModeProxy:
+		if host.passphrase == "" {
+			return fmt.Errorf("proxy mode requires a passphrase (use --key-env, --key-file, or --key-stdin)")
+		}
+		if envelope.IsEnvelope(manifestData) {
+			return fmt.Errorf("proxy mode requires a plaintext manifest.json on disk")
+		}
+		if _, err := manifest.Parse(manifestData); err != nil {
+			return fmt.Errorf("manifest validation: %w", err)
+		}
+	}
+	return nil
+}
+
+func verifyManifestRefs(fsys fs.FS, data []byte) error {
+	m, err := manifest.Parse(data)
+	if err != nil {
+		return err
+	}
+	for _, st := range m.Stories {
+		if err := checkRefExists(fsys, st.Link, "story"); err != nil {
+			return err
+		}
+		if st.Thumbnail != "" {
+			if err := checkRefExists(fsys, st.Thumbnail, "thumbnail"); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func checkRefExists(fsys fs.FS, ref, kind string) error {
@@ -199,10 +295,10 @@ func checkRefExists(fsys fs.FS, ref, kind string) error {
 
 // verifyEncryptedKey verifies the configured passphrase against an encrypted
 // item in the store when possible.
-func (s *Server) verifyEncryptedKey() error {
-	data, err := fs.ReadFile(s.fsys, "manifest.json")
+func verifyEncryptedKey(host *sourceHost) error {
+	data, err := fs.ReadFile(host.fsys, "manifest.json")
 	if err == nil && envelope.IsEnvelope(data) {
-		if _, _, err := envelope.ParseAndDecrypt(s.cfg.Passphrase, data); err != nil {
+		if _, _, err := envelope.ParseAndDecrypt(host.passphrase, data); err != nil {
 			return fmt.Errorf("verify key against manifest: %w", err)
 		}
 		return nil
@@ -216,11 +312,11 @@ func (s *Server) verifyEncryptedKey() error {
 		if !ok || !strings.HasSuffix(rel, ".encrypted") {
 			continue
 		}
-		raw, err := fs.ReadFile(s.fsys, rel)
+		raw, err := fs.ReadFile(host.fsys, rel)
 		if err != nil {
 			continue
 		}
-		if _, _, err := envelope.ParseAndDecrypt(s.cfg.Passphrase, raw); err != nil {
+		if _, _, err := envelope.ParseAndDecrypt(host.passphrase, raw); err != nil {
 			return fmt.Errorf("verify key against %s: %w", rel, err)
 		}
 		return nil
@@ -262,15 +358,82 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(rec, "not found", http.StatusNotFound)
 		return
 	}
+	if rel == "" && s.multi {
+		s.serveIndex(rec, r)
+		return
+	}
+	host, subRel, ok := s.route(rel)
+	if !ok {
+		http.Error(rec, "not found", http.StatusNotFound)
+		return
+	}
 
 	switch s.cfg.Mode {
 	case ModePlain:
-		s.servePlain(rec, r, rel)
+		s.servePlain(host, rec, r, subRel)
 	case ModeEncrypted:
-		s.serveEncrypted(rec, r, rel)
+		s.serveEncrypted(host, rec, r, subRel)
 	case ModeProxy:
-		s.serveProxy(rec, r, rel)
+		s.serveProxy(host, rec, r, subRel)
 	}
+}
+
+// route maps a cleaned request path to a hosted source and the path relative
+// to that source's root.
+func (s *Server) route(rel string) (*sourceHost, string, bool) {
+	if !s.multi {
+		if rel == "" {
+			return nil, "", false
+		}
+		return s.single, rel, true
+	}
+	if rel == "" {
+		return nil, "", false
+	}
+	name, sub, hasSlash := strings.Cut(rel, "/")
+	host, ok := s.sources[name]
+	if !ok || !hasSlash || sub == "" {
+		return nil, "", false
+	}
+	return host, sub, true
+}
+
+type sourceIndexEntry struct {
+	Name              string `json:"name"`
+	Manifest          string `json:"manifest"`
+	ManifestEncrypted bool   `json:"manifestEncrypted"`
+}
+
+type sourceIndex struct {
+	Sources []sourceIndexEntry `json:"sources"`
+}
+
+// serveIndex lists the hosted sub-sources of a multi-source root at "/".
+func (s *Server) serveIndex(w http.ResponseWriter, r *http.Request) {
+	index := sourceIndex{Sources: make([]sourceIndexEntry, 0, len(s.order))}
+	for _, name := range s.order {
+		host := s.sources[name]
+		entry := sourceIndexEntry{
+			Name:     name,
+			Manifest: (&url.URL{Path: "/" + name + "/manifest.json"}).EscapedPath(),
+		}
+		switch s.cfg.Mode {
+		case ModeProxy:
+			entry.ManifestEncrypted = s.cfg.EncryptManifest
+		case ModeEncrypted:
+			if data, err := fs.ReadFile(host.fsys, "manifest.json"); err == nil {
+				entry.ManifestEncrypted = envelope.IsEnvelope(data)
+			}
+		}
+		index.Sources = append(index.Sources, entry)
+	}
+	body, err := json.MarshalIndent(index, "", "  ")
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	body = append(body, '\n')
+	writeJSONResponse(w, r, body)
 }
 
 func (s *Server) setCommonHeaders(w http.ResponseWriter) {
@@ -287,6 +450,7 @@ func (s *Server) setCommonHeaders(w http.ResponseWriter) {
 }
 
 // cleanRequestPath normalizes a request path and rejects traversal attempts.
+// The root path "/" is returned as an empty relative path.
 func cleanRequestPath(raw string) (string, bool) {
 	if raw == "" || strings.ContainsRune(raw, 0) || strings.Contains(raw, "\\") {
 		return "", false
@@ -299,7 +463,7 @@ func cleanRequestPath(raw string) (string, bool) {
 	cleaned := path.Clean("/" + raw)
 	rel := strings.TrimPrefix(cleaned, "/")
 	if rel == "" || rel == "." {
-		return "", false
+		return "", true
 	}
 	if rel == ".." || strings.HasPrefix(rel, "../") {
 		return "", false
@@ -318,8 +482,8 @@ func contentTypeForPath(rel string) string {
 }
 
 // servePlain serves files as-is with Range and conditional request support.
-func (s *Server) servePlain(w http.ResponseWriter, r *http.Request, rel string) {
-	f, err := s.fsys.Open(rel)
+func (s *Server) servePlain(host *sourceHost, w http.ResponseWriter, r *http.Request, rel string) {
+	f, err := host.fsys.Open(rel)
 	if err != nil {
 		http.NotFound(w, r)
 		return
@@ -344,8 +508,8 @@ func (s *Server) servePlain(w http.ResponseWriter, r *http.Request, rel string) 
 
 // serveEncrypted serves a pre-encrypted store. Envelope files are served as
 // full application/json responses without range support.
-func (s *Server) serveEncrypted(w http.ResponseWriter, r *http.Request, rel string) {
-	f, err := s.fsys.Open(rel)
+func (s *Server) serveEncrypted(host *sourceHost, w http.ResponseWriter, r *http.Request, rel string) {
+	f, err := host.fsys.Open(rel)
 	if err != nil {
 		http.NotFound(w, r)
 		return

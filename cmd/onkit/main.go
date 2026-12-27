@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 
@@ -135,11 +136,56 @@ func (c *cli) keyFlags() keyFlags {
 	return keyFlags{env: env, file: file, stdin: stdin, key: key}
 }
 
-// resolveKey reads the passphrase from the configured source. Exactly one key
-// source may be given. When required is false and no key flags are set it
-// returns an empty string.
+// resolveKey reads the passphrase for a single-source operation. When required
+// is false and no key flags are set it returns an empty string.
 func (c *cli) resolveKey(required bool) (string, error) {
-	kf := c.keyFlags()
+	pass, _, err := c.resolveKeys(nil, required)
+	return pass, err
+}
+
+// resolveKeys reads the passphrase configuration for one source (sources is
+// empty) or for a multi-source root (sources lists sub-source names).
+func (c *cli) resolveKeys(sources []string, required bool) (string, map[string]string, error) {
+	return resolveKeySet(c.keyFlags(), sources, required, c.stdin, c.warnf)
+}
+
+// sourceEnvSuffix converts a sub-source directory name into an environment
+// variable suffix (upper case, non-alphanumeric characters replaced with "_").
+func sourceEnvSuffix(name string) string {
+	var b strings.Builder
+	for _, r := range strings.ToUpper(name) {
+		switch {
+		case r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+			b.WriteRune(r)
+		default:
+			b.WriteRune('_')
+		}
+	}
+	return b.String()
+}
+
+func readPassphraseFile(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("read key file: %w", err)
+	}
+	pass := strings.TrimRight(string(data), "\r\n")
+	if strings.TrimSpace(pass) == "" {
+		return "", fmt.Errorf("key file %s is empty", path)
+	}
+	return pass, nil
+}
+
+// resolveKeySet implements passphrase resolution from the key flags.
+//
+// For a single source (sources empty) one passphrase is returned. For a
+// multi-source root:
+//   - --key-env NAME accepts per-source overrides via NAME_<SOURCE>
+//     environment variables (falling back to NAME);
+//   - --key-file may be a directory containing one file per source named after
+//     the source (otherwise the single file is shared by every source);
+//   - --key-stdin and --key apply one passphrase to every source.
+func resolveKeySet(kf keyFlags, sources []string, required bool, stdin io.Reader, warnf func(string, ...any)) (string, map[string]string, error) {
 	provided := 0
 	if kf.env != "" {
 		provided++
@@ -154,50 +200,99 @@ func (c *cli) resolveKey(required bool) (string, error) {
 		provided++
 	}
 	if provided > 1 {
-		return "", fmt.Errorf("specify only one of --key-env, --key-file, --key-stdin, or --key")
+		return "", nil, fmt.Errorf("specify only one of --key-env, --key-file, --key-stdin, or --key")
 	}
-	var pass string
 	switch {
 	case kf.env != "":
-		value, ok := os.LookupEnv(kf.env)
-		if !ok || value == "" {
-			return "", fmt.Errorf("environment variable %s is not set or empty", kf.env)
+		if len(sources) == 0 {
+			value, ok := os.LookupEnv(kf.env)
+			if !ok || value == "" {
+				return "", nil, fmt.Errorf("environment variable %s is not set or empty", kf.env)
+			}
+			return value, nil, nil
 		}
-		pass = value
-	case kf.file != "":
-		data, err := os.ReadFile(kf.file)
-		if err != nil {
-			return "", fmt.Errorf("read key file: %w", err)
-		}
-		pass = strings.TrimRight(string(data), "\r\n")
-		if strings.TrimSpace(pass) == "" {
-			return "", fmt.Errorf("key file %s is empty", kf.file)
-		}
-		if runtime.GOOS != "windows" {
-			if info, err := os.Stat(kf.file); err == nil && info.Mode().Perm()&0o077 != 0 {
-				c.warnf("key file %s is readable by other users; chmod 600 is recommended", kf.file)
+		defaultVal, _ := os.LookupEnv(kf.env)
+		perSource := make(map[string]string)
+		var missing []string
+		for _, name := range sources {
+			overrideVar := kf.env + "_" + sourceEnvSuffix(name)
+			if v, ok := os.LookupEnv(overrideVar); ok && v != "" {
+				perSource[name] = v
+				continue
+			}
+			if defaultVal == "" {
+				missing = append(missing, fmt.Sprintf("%s or %s", overrideVar, kf.env))
 			}
 		}
-	case kf.stdin:
-		data, err := io.ReadAll(c.stdin)
+		if len(missing) > 0 && required {
+			return "", nil, fmt.Errorf("passphrase environment variable is not set for %d source(s): set %s", len(missing), strings.Join(missing, ", "))
+		}
+		if defaultVal == "" && len(perSource) == 0 {
+			return "", nil, fmt.Errorf("environment variable %s is not set or empty", kf.env)
+		}
+		return defaultVal, perSource, nil
+	case kf.file != "":
+		info, err := os.Stat(kf.file)
 		if err != nil {
-			return "", fmt.Errorf("read passphrase from stdin: %w", err)
+			return "", nil, fmt.Errorf("read key file: %w", err)
 		}
-		pass = strings.TrimRight(string(data), "\r\n")
+		if info.IsDir() {
+			if len(sources) == 0 {
+				return "", nil, fmt.Errorf("key file %s is a directory; expected a regular file", kf.file)
+			}
+			perSource := make(map[string]string)
+			var missing []string
+			for _, name := range sources {
+				p := filepath.Join(kf.file, name)
+				if _, statErr := os.Stat(p); statErr != nil {
+					if os.IsNotExist(statErr) {
+						missing = append(missing, p)
+						continue
+					}
+					return "", nil, fmt.Errorf("read key file: %w", statErr)
+				}
+				pass, err := readPassphraseFile(p)
+				if err != nil {
+					return "", nil, err
+				}
+				perSource[name] = pass
+			}
+			if len(missing) > 0 && required {
+				return "", nil, fmt.Errorf("key file is missing for %d source(s): %s", len(missing), strings.Join(missing, ", "))
+			}
+			if len(perSource) == 0 {
+				return "", nil, fmt.Errorf("no key files found in %s (expected one file per source: %s)", kf.file, strings.Join(sources, ", "))
+			}
+			return "", perSource, nil
+		}
+		pass, err := readPassphraseFile(kf.file)
+		if err != nil {
+			return "", nil, err
+		}
+		if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 && warnf != nil {
+			warnf("key file %s is readable by other users; chmod 600 is recommended", kf.file)
+		}
+		return pass, nil, nil
+	case kf.stdin:
+		data, err := io.ReadAll(stdin)
+		if err != nil {
+			return "", nil, fmt.Errorf("read passphrase from stdin: %w", err)
+		}
+		pass := strings.TrimRight(string(data), "\r\n")
 		if pass == "" {
-			return "", fmt.Errorf("no passphrase was provided on stdin")
+			return "", nil, fmt.Errorf("no passphrase was provided on stdin")
 		}
+		return pass, nil, nil
 	case kf.key != "":
-		c.warnf("--key exposes the passphrase in process arguments; prefer --key-env, --key-file, or --key-stdin")
-		pass = kf.key
-	}
-	if pass == "" {
-		if required {
-			return "", fmt.Errorf("passphrase required: use --key-env, --key-file, or --key-stdin")
+		if warnf != nil {
+			warnf("--key exposes the passphrase in process arguments; prefer --key-env, --key-file, or --key-stdin")
 		}
-		return "", nil
+		return kf.key, nil, nil
 	}
-	return pass, nil
+	if required {
+		return "", nil, fmt.Errorf("passphrase required: use --key-env, --key-file, or --key-stdin")
+	}
+	return "", nil, nil
 }
 
 func (c *cli) printf(format string, args ...any) {

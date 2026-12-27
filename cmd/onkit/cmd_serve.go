@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -29,7 +30,12 @@ func newServeCmd() *cobra.Command {
 
   plain      serve files as-is
   encrypted  serve a pre-encrypted store produced by 'onkit encrypt'
-  proxy      encrypt plaintext files on the fly (passphrase required)`,
+  proxy      encrypt plaintext files on the fly (passphrase required)
+
+If [dir] contains a manifest.json it is hosted as a single source. Otherwise
+every immediate subdirectory that contains a manifest.json is hosted as its
+own source under /<subdir>/ (for example /daily/manifest.json), and "/"
+returns a JSON index of the hosted sources.`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c := readCLI(cmd)
@@ -57,15 +63,26 @@ func newServeCmd() *cobra.Command {
 					c.warnf("--no-cache only applies to proxy mode")
 				}
 			}
+
+			sourceNames, multi, err := server.DiscoverSources(paths.Root)
+			if err != nil {
+				return err
+			}
+			var keySources []string
+			if multi {
+				keySources = sourceNames
+			}
 			requireKey := modeVal == "proxy" || (modeVal == "encrypted" && cfg.VerifyKey)
-			pass, err := c.resolveKey(requireKey)
+			pass, perSource, err := c.resolveKeys(keySources, requireKey)
 			if err != nil {
 				return err
 			}
 
 			manifestEncrypted := false
-			if data, rerr := os.ReadFile(paths.ManifestPath); rerr == nil {
-				manifestEncrypted = envelope.IsEnvelope(data)
+			if !multi {
+				if data, rerr := os.ReadFile(paths.ManifestPath); rerr == nil {
+					manifestEncrypted = envelope.IsEnvelope(data)
+				}
 			}
 			if modeVal == "proxy" && cfg.EncryptManifest {
 				manifestEncrypted = true
@@ -74,6 +91,7 @@ func newServeCmd() *cobra.Command {
 			cfg.Root = paths.Root
 			cfg.Mode = server.Mode(modeVal)
 			cfg.Passphrase = pass
+			cfg.Passphrases = perSource
 			cfg.LogWriter = c.stderr
 			srv, err := server.New(cfg)
 			if err != nil {
@@ -116,18 +134,42 @@ func newServeCmd() *cobra.Command {
 			if tlsCert != "" {
 				scheme = "https"
 			}
-			startup := map[string]any{
-				"root":              paths.Root,
-				"mode":              modeVal,
-				"addr":              ln.Addr().String(),
-				"url":               fmt.Sprintf("%s://%s", scheme, ln.Addr().String()),
-				"manifestEncrypted": manifestEncrypted,
-				"tls":               tlsCert != "",
-			}
-			if c.jsonOut {
-				_ = c.printJSON(startup)
+			if multi {
+				startup := map[string]any{
+					"root":        paths.Root,
+					"mode":        modeVal,
+					"addr":        ln.Addr().String(),
+					"url":         fmt.Sprintf("%s://%s", scheme, ln.Addr().String()),
+					"tls":         tlsCert != "",
+					"multiSource": true,
+					"sources":     sourceNames,
+				}
+				if modeVal == "proxy" {
+					startup["manifestEncrypted"] = cfg.EncryptManifest
+				}
+				if c.jsonOut {
+					_ = c.printJSON(startup)
+				} else {
+					c.printf("Serving %d source(s) under %s in %s mode at %s://%s\n", len(sourceNames), paths.Root, modeVal, scheme, ln.Addr().String())
+					for _, name := range sourceNames {
+						manifestPath := (&url.URL{Path: "/" + name + "/manifest.json"}).EscapedPath()
+						c.printf("  %s://%s%s\n", scheme, ln.Addr().String(), manifestPath)
+					}
+				}
 			} else {
-				c.printf("Serving %s in %s mode at %s://%s (manifest encrypted: %v)\n", paths.Root, modeVal, scheme, ln.Addr().String(), manifestEncrypted)
+				startup := map[string]any{
+					"root":              paths.Root,
+					"mode":              modeVal,
+					"addr":              ln.Addr().String(),
+					"url":               fmt.Sprintf("%s://%s", scheme, ln.Addr().String()),
+					"manifestEncrypted": manifestEncrypted,
+					"tls":               tlsCert != "",
+				}
+				if c.jsonOut {
+					_ = c.printJSON(startup)
+				} else {
+					c.printf("Serving %s in %s mode at %s://%s (manifest encrypted: %v)\n", paths.Root, modeVal, scheme, ln.Addr().String(), manifestEncrypted)
+				}
 			}
 
 			select {
