@@ -13,4 +13,4 @@ COPY --from=build /out/onkit /usr/local/bin/onkit
 USER nonroot:nonroot
 EXPOSE 8080
 ENTRYPOINT ["onkit"]
-CMD ["serve", "/source", "--mode", "encrypted", "--addr", ":8080"]
+CMD ["serve", "/source", "--mode", "proxy", "--addr", ":8080", "--encrypt-manifest", "--key-env", "OPENNEWS_SOURCE_KEY"]

@@ -175,10 +175,63 @@ content.
 
 ## Docker
 
+The image defaults to **proxy mode**. Mount a plaintext source directory at
+`/source` (read-only) and every response is encrypted on the wire, including
+`manifest.json`:
+
 ```sh
 docker build -t onkit .
-docker run --rm -p 8080:8080 -v "$PWD/publish:/source:ro" onkit
+docker run --rm -p 8080:8080 \
+  -v "$PWD/source:/source:ro" \
+  -e OPENNEWS_SOURCE_KEY='your-long-random-passphrase' \
+  onkit
 ```
+
+The default command is:
+
+```text
+onkit serve /source --mode proxy --addr :8080 --encrypt-manifest --key-env OPENNEWS_SOURCE_KEY
+```
+
+To serve a pre-encrypted publish directory instead, override the command:
+
+```sh
+docker run --rm -p 8080:8080 -v "$PWD/publish:/source:ro" \
+  onkit serve /source --mode encrypted --addr :8080
+```
+
+### Setting the encryption key
+
+Proxy mode requires a passphrase. Pick exactly one source and pass it to the
+container:
+
+- **Environment variable (image default):** `--key-env OPENNEWS_SOURCE_KEY`
+  with `-e OPENNEWS_SOURCE_KEY='...'`, `--env-file`, or Compose
+  `environment:`.
+
+  ```sh
+  # .env file referenced by Compose or passed with --env-file
+  OPENNEWS_SOURCE_KEY=your-long-random-passphrase
+  ```
+
+- **Key file (recommended for Docker secrets):** mount a file and use
+  `--key-file`. Trailing CR/LF is stripped, so a file written with `echo` works.
+
+  ```sh
+  docker run --rm -p 8080:8080 \
+    -v "$PWD/source:/source:ro" \
+    -v "$PWD/source.key:/run/secrets/onkit-key:ro" \
+    onkit serve /source --mode proxy --addr :8080 --encrypt-manifest \
+      --key-file /run/secrets/onkit-key
+  ```
+
+- **stdin:** use `--key-stdin` with `docker run -i` and pipe the passphrase in.
+
+- **`--key VALUE`** works but prints a warning: command-line arguments are
+  visible to other local users and show up in `docker inspect`.
+
+Note that `docker inspect` also exposes `-e` environment values; on shared
+hosts prefer a mounted key file or Docker secret over an environment variable.
 
 Example Compose pairing with a scraper that writes plaintext to a shared volume:
 
@@ -191,16 +244,6 @@ services:
 
   onkit:
     image: onkit
-    command:
-      - serve
-      - /source
-      - --mode
-      - proxy
-      - --addr
-      - ":8080"
-      - --encrypt-manifest
-      - --key-env
-      - OPENNEWS_SOURCE_KEY
     environment:
       OPENNEWS_SOURCE_KEY: ${OPENNEWS_SOURCE_KEY}
     volumes:
