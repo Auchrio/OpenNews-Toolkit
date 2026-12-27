@@ -1,0 +1,20 @@
+{
+  "source": {
+    "title": "The Daily Example",
+    "description": "Example source used by the toolkit tests",
+    "author": "Example Staff",
+    "logo": "./logo.png"
+  },
+  "stories": [
+    {
+      "id": "f1e2d3c4b5a697887766554433221100",
+      "title": "Walking Backwards Into the Future",
+      "author": "Elena Vasquez",
+      "link": "./stories/f1e2d3c4b5a697887766554433221100.md",
+      "thumbnail": "./images/skyline.jpg",
+      "preview": "The city council voted on Tuesday to make the plan permanent.",
+      "publishedAt": "2026-12-25T00:00:00Z",
+      "sourceUrl": "https://publisher.example/2026/12/25/walking-backwards.html"
+    }
+  ]
+}

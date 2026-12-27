@@ -1,0 +1,5 @@
+/onkit
+/onkit.exe
+/dist/
+*.test
+*.out
