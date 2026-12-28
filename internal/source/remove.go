@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/Auchrio/opennews-toolkit/internal/envelope"
 	"github.com/Auchrio/opennews-toolkit/internal/manifest"
 )
 
@@ -58,7 +59,7 @@ func collectOtherReferences(paths Paths, m *manifest.Manifest, skipIdx int) map[
 		if err != nil {
 			continue
 		}
-		kind := manifest.ContentKindForPath(s.Link)
+		kind := s.ContentKind()
 		if kind == "" {
 			continue
 		}
@@ -69,6 +70,58 @@ func collectOtherReferences(paths Paths, m *manifest.Manifest, skipIdx int) map[
 		for _, ref := range mediaRefs {
 			if rel, ok := manifest.LocalRefRelPath(ref); ok {
 				refs[baseAssetRel(rel)] = true
+			}
+		}
+	}
+	for _, entry := range m.Archives {
+		if !manifest.IsLocalRelativeRef(entry.URL) {
+			continue
+		}
+		archiveRel, ok := manifest.LocalRefRelPath(entry.URL)
+		if !ok {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(paths.Root, filepath.FromSlash(archiveRel)))
+		if err != nil || envelope.IsEnvelope(data) {
+			continue
+		}
+		archive, err := manifest.ParseArchive(data)
+		if err != nil {
+			continue
+		}
+		baseDir := manifest.ArchiveBaseDir(archiveRel)
+		for i := range archive.Stories {
+			s := archive.Stories[i]
+			rel, ok := manifest.LocalRefRelPathFrom(baseDir, s.Link)
+			if !ok {
+				continue
+			}
+			refs[baseAssetRel(rel)] = true
+			if s.Thumbnail != "" {
+				if thumbRel, ok := manifest.LocalRefRelPathFrom(baseDir, s.Thumbnail); ok {
+					refs[baseAssetRel(thumbRel)] = true
+				}
+			}
+			if s.IsEncrypted() {
+				continue
+			}
+			abs := filepath.Join(paths.Root, filepath.FromSlash(rel))
+			storyData, err := os.ReadFile(abs)
+			if err != nil {
+				continue
+			}
+			kind := s.ContentKind()
+			if kind == "" {
+				continue
+			}
+			mediaRefs, err := manifest.CollectMediaRefs(storyData, kind)
+			if err != nil {
+				continue
+			}
+			for _, ref := range mediaRefs {
+				if mediaRel, ok := manifest.LocalRefRelPath(ref); ok {
+					refs[baseAssetRel(mediaRel)] = true
+				}
 			}
 		}
 	}

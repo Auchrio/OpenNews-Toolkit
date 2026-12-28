@@ -53,18 +53,22 @@ Standard form:
       "key": "optional-public-story-key",
       "sourceUrl": "https://publisher.example/article"
     }
-  ]
+  ],
+  "archives": ["./archive/2025.json", {"url": "./archive/2024.json"}]
 }
 ```
 
 Notes:
 
 - Story fields `date` and `published` are accepted aliases for `publishedAt`.
+- Story `format` or `type` set to `"html"` (or `"text/html"`) marks an HTML story even without an `.html` link extension.
 - Legacy map manifests (`{ "id": { "title": "...", "link": "..." } }`) are supported by the reader. The toolkit should normalize to the standard form but may read both.
 - Relative `link`, `thumbnail`, and image URLs resolve relative to the manifest URL.
 - A story is treated as encrypted when `encrypted: true` or its `link` ends in `.encrypted`.
 - A thumbnail is treated as encrypted when its URL ends in `.encrypted`.
 - Markdown body images are treated as encrypted when their URL ends in `.encrypted`; encrypted image envelopes must include `mediaType`.
+- `archives` lists archive files that hold older stories. Entries may be strings or objects with `url`/`link`. Each archive file is either a JSON array of story objects or an object with a `stories` array; relative story links inside an archive resolve against the archive file URL (for example `../stories/old.md` from `archive/2025.json`). Archive files may be encrypted envelopes at the same URL.
+- `source.recommendedSources` entries that point at local sub-source manifests (for example `./nyt/manifest.json` or `./nyt/`) identify a hub collection root. The hub manifest is a normal source for the reader; each subdirectory is a separate source mounted at `/<name>/manifest.json` when hosted.
 
 ### Encrypted envelope
 
@@ -266,9 +270,11 @@ ID       FORMAT  ENCRYPTED  PUBLISHED   TITLE
 - IDs are unique.
 - Duplicate `sourceUrl` or duplicate title+date values are reported.
 - Referenced stories and thumbnails exist on disk.
+- Referenced archive files exist, parse as arrays or `{ "stories": [...] }`, and their stories are checked with links resolved relative to the archive file.
 - Encrypted flags and `.encrypted` extensions match.
 - Unknown fields are preserved.
 - With `--deep`, decrypt and validate every envelope (format, 250000 iterations, 16-byte salt, 12-byte IV, GCM authentication), verify `mediaType` on image envelopes, and verify image references in Markdown are encrypted when the story is encrypted.
+- On a collection root, validate the hub manifest and every sub-source.
 - Fail (non-zero exit) on errors, warn on missing optional metadata.
 
 ---

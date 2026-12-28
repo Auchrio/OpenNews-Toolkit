@@ -257,7 +257,18 @@ func newAutofillCmd() *cobra.Command {
 				return c.printJSON(res)
 			}
 			w := tabwriter.NewWriter(c.stdout, 0, 0, 2, ' ', 0)
-			fmt.Fprintln(w, "ID\tLINK\tFILLED\tMISSING\tCHANGED\tNOTE")
+			hasSource := false
+			for _, item := range res.Items {
+				if item.Source != "" {
+					hasSource = true
+					break
+				}
+			}
+			if hasSource {
+				fmt.Fprintln(w, "SOURCE\tID\tLINK\tFILLED\tMISSING\tCHANGED\tNOTE")
+			} else {
+				fmt.Fprintln(w, "ID\tLINK\tFILLED\tMISSING\tCHANGED\tNOTE")
+			}
 			for _, item := range res.Items {
 				filled := make([]string, 0, len(item.Report.Filled))
 				for _, ch := range item.Report.Filled {
@@ -271,7 +282,11 @@ func newAutofillCmd() *cobra.Command {
 				if item.Error != "" {
 					note = "error: " + item.Error
 				}
-				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", item.ID, item.Link, strings.Join(filled, ", "), strings.Join(item.Report.Missing, ", "), changed, note)
+				if hasSource {
+					fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", item.Source, item.ID, item.Link, strings.Join(filled, ", "), strings.Join(item.Report.Missing, ", "), changed, note)
+				} else {
+					fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", item.ID, item.Link, strings.Join(filled, ", "), strings.Join(item.Report.Missing, ", "), changed, note)
+				}
 			}
 			w.Flush()
 			if res.Changed && res.DryRun {
@@ -281,7 +296,11 @@ func newAutofillCmd() *cobra.Command {
 				c.printf("Loose story files (not in manifest):\n")
 				for _, d := range res.Discovered {
 					title := d.Result.Title
-					c.printf("  %s\t%s\n", d.File, title)
+					file := d.File
+					if d.Source != "" {
+						file = d.Source + "/" + file
+					}
+					c.printf("  %s\t%s\n", file, title)
 				}
 			}
 			return nil
@@ -314,7 +333,18 @@ func newListCmd() *cobra.Command {
 				return c.printJSON(res)
 			}
 			w := tabwriter.NewWriter(c.stdout, 0, 0, 2, ' ', 0)
-			fmt.Fprintln(w, "ID\tFORMAT\tENCRYPTED\tPUBLISHED\tTITLE")
+			hasSource := false
+			for _, row := range res.Stories {
+				if row.Source != "" {
+					hasSource = true
+					break
+				}
+			}
+			if hasSource {
+				fmt.Fprintln(w, "SOURCE\tID\tFORMAT\tENCRYPTED\tPUBLISHED\tTITLE")
+			} else {
+				fmt.Fprintln(w, "ID\tFORMAT\tENCRYPTED\tPUBLISHED\tTITLE")
+			}
 			for _, row := range res.Stories {
 				enc := "no"
 				if row.Encrypted {
@@ -324,7 +354,11 @@ func newListCmd() *cobra.Command {
 				if len(pub) > 10 {
 					pub = pub[:10]
 				}
-				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", row.ID, row.Format, enc, pub, row.Title)
+				if hasSource {
+					fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", row.Source, row.ID, row.Format, enc, pub, row.Title)
+				} else {
+					fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", row.ID, row.Format, enc, pub, row.Title)
+				}
 			}
 			w.Flush()
 			return nil

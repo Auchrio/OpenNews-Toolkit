@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -67,6 +68,12 @@ returns a JSON index of the hosted sources.`,
 			sourceNames, multi, err := server.DiscoverSources(paths.Root)
 			if err != nil {
 				return err
+			}
+			hubManifest := false
+			if multi {
+				if info, statErr := os.Stat(filepath.Join(paths.Root, "manifest.json")); statErr == nil && !info.IsDir() {
+					hubManifest = true
+				}
 			}
 			var keySources []string
 			if multi {
@@ -142,7 +149,11 @@ returns a JSON index of the hosted sources.`,
 					"url":         fmt.Sprintf("%s://%s", scheme, ln.Addr().String()),
 					"tls":         tlsCert != "",
 					"multiSource": true,
+					"hubManifest": hubManifest,
 					"sources":     sourceNames,
+				}
+				if hubManifest {
+					startup["manifest"] = "/manifest.json"
 				}
 				if modeVal == "proxy" {
 					startup["manifestEncrypted"] = cfg.EncryptManifest
@@ -151,6 +162,9 @@ returns a JSON index of the hosted sources.`,
 					_ = c.printJSON(startup)
 				} else {
 					c.printf("Serving %d source(s) under %s in %s mode at %s://%s\n", len(sourceNames), paths.Root, modeVal, scheme, ln.Addr().String())
+					if hubManifest {
+						c.printf("  %s://%s/manifest.json (hub)\n", scheme, ln.Addr().String())
+					}
 					for _, name := range sourceNames {
 						manifestPath := (&url.URL{Path: "/" + name + "/manifest.json"}).EscapedPath()
 						c.printf("  %s://%s%s\n", scheme, ln.Addr().String(), manifestPath)

@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Auchrio/opennews-toolkit/internal/collection"
 	"github.com/Auchrio/opennews-toolkit/internal/envelope"
 	"github.com/Auchrio/opennews-toolkit/internal/manifest"
 	"github.com/Auchrio/opennews-toolkit/internal/media"
@@ -68,11 +69,12 @@ type Config struct {
 
 // sourceHost is one hosted OpenNews source directory.
 type sourceHost struct {
-	name           string // empty for a single-source root
+	name           string // empty for a single-source root or the hub manifest
 	root           string
 	fsys           fs.FS
 	passphrase     string
 	keyFingerprint string
+	archivePaths   map[string]bool // proxy mode: archive files relative to root
 }
 
 func keyFingerprint(passphrase string) string {
@@ -87,6 +89,7 @@ func keyFingerprint(passphrase string) string {
 type Server struct {
 	cfg     Config
 	single  *sourceHost
+	hub     *sourceHost // root manifest.json of a hub multi-source root
 	sources map[string]*sourceHost
 	order   []string
 	multi   bool
@@ -97,40 +100,15 @@ type Server struct {
 
 // DiscoverSources reports whether root is a single-source directory (it
 // contains manifest.json) or a multi-source root whose immediate
-// subdirectories each contain a manifest.json. For multi-source roots it
-// returns the sorted sub-directory names.
+// subdirectories each contain a manifest.json. A root manifest.json whose
+// source.recommendedSources point at local sub-source manifests marks a hub
+// multi-source root. For multi-source roots it returns the sub-directory names.
 func DiscoverSources(root string) (names []string, multi bool, err error) {
-	rootAbs, err := filepath.Abs(root)
+	layout, err := collection.Discover(root)
 	if err != nil {
 		return nil, false, err
 	}
-	info, err := os.Stat(rootAbs)
-	if err != nil {
-		return nil, false, fmt.Errorf("source root: %w", err)
-	}
-	if !info.IsDir() {
-		return nil, false, fmt.Errorf("source root %s is not a directory", rootAbs)
-	}
-	if mInfo, err := os.Stat(filepath.Join(rootAbs, "manifest.json")); err == nil && !mInfo.IsDir() {
-		return nil, false, nil
-	}
-	entries, err := os.ReadDir(rootAbs)
-	if err != nil {
-		return nil, false, err
-	}
-	for _, entry := range entries {
-		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
-			continue
-		}
-		mp := filepath.Join(rootAbs, entry.Name(), "manifest.json")
-		if mInfo, err := os.Stat(mp); err == nil && !mInfo.IsDir() {
-			names = append(names, entry.Name())
-		}
-	}
-	if len(names) == 0 {
-		return nil, false, fmt.Errorf("no manifest.json found in %s or its immediate subdirectories", rootAbs)
-	}
-	return names, true, nil
+	return layout.Names, layout.Multi, nil
 }
 
 // New validates cfg and prepares a server.
@@ -197,6 +175,10 @@ func New(cfg Config) (*Server, error) {
 	if multi {
 		s.multi = true
 		s.order = names
+		if info, err := os.Stat(filepath.Join(rootAbs, "manifest.json")); err == nil && !info.IsDir() {
+			s.hub = makeHost("")
+			hosts = append(hosts, s.hub)
+		}
 		for _, name := range names {
 			host := makeHost(name)
 			s.sources[name] = host
@@ -211,6 +193,9 @@ func New(cfg Config) (*Server, error) {
 		if err := s.validateHost(host); err != nil {
 			if host.name != "" {
 				return nil, fmt.Errorf("source %q: %w", host.name, err)
+			}
+			if host == s.hub {
+				return nil, fmt.Errorf("hub manifest: %w", err)
 			}
 			return nil, err
 		}
@@ -231,11 +216,11 @@ func (s *Server) validateHost(host *sourceHost) error {
 				if err != nil {
 					return fmt.Errorf("verify encrypted manifest: %w", err)
 				}
-				if err := verifyManifestRefs(host.fsys, plain); err != nil {
+				if err := verifyManifestRefs(host.fsys, plain, host.passphrase); err != nil {
 					return fmt.Errorf("manifest validation: %w", err)
 				}
 			}
-		} else if err := verifyManifestRefs(host.fsys, manifestData); err != nil {
+		} else if err := verifyManifestRefs(host.fsys, manifestData, host.passphrase); err != nil {
 			return fmt.Errorf("manifest validation: %w", err)
 		}
 		if s.cfg.VerifyKey {
@@ -253,14 +238,26 @@ func (s *Server) validateHost(host *sourceHost) error {
 		if envelope.IsEnvelope(manifestData) {
 			return fmt.Errorf("proxy mode requires a plaintext manifest.json on disk")
 		}
-		if _, err := manifest.Parse(manifestData); err != nil {
+		m, err := manifest.Parse(manifestData)
+		if err != nil {
 			return fmt.Errorf("manifest validation: %w", err)
+		}
+		host.archivePaths = make(map[string]bool)
+		for _, entry := range m.Archives {
+			if !manifest.IsLocalRelativeRef(entry.URL) {
+				continue
+			}
+			rel, ok := manifest.LocalRefRelPath(entry.URL)
+			if !ok {
+				return fmt.Errorf("manifest validation: archive %q is not a local relative path under the source root", entry.URL)
+			}
+			host.archivePaths[rel] = true
 		}
 	}
 	return nil
 }
 
-func verifyManifestRefs(fsys fs.FS, data []byte) error {
+func verifyManifestRefs(fsys fs.FS, data []byte, passphrase string) error {
 	m, err := manifest.Parse(data)
 	if err != nil {
 		return err
@@ -275,11 +272,57 @@ func verifyManifestRefs(fsys fs.FS, data []byte) error {
 			}
 		}
 	}
+	for _, entry := range m.Archives {
+		if !manifest.IsLocalRelativeRef(entry.URL) {
+			continue
+		}
+		rel, ok := manifest.LocalRefRelPath(entry.URL)
+		if !ok {
+			return fmt.Errorf("archive %s is not a local relative path under the source root", entry.URL)
+		}
+		if err := checkRefExists(fsys, entry.URL, "archive"); err != nil {
+			return err
+		}
+		raw, err := fs.ReadFile(fsys, rel)
+		if err != nil {
+			return fmt.Errorf("archive %s is not readable: %w", rel, err)
+		}
+		archivePlain := raw
+		if envelope.IsEnvelope(raw) {
+			if passphrase == "" {
+				continue
+			}
+			plain, _, err := envelope.ParseAndDecrypt(passphrase, raw)
+			if err != nil {
+				return fmt.Errorf("archive %s: %w", rel, err)
+			}
+			archivePlain = plain
+		}
+		archive, err := manifest.ParseArchive(archivePlain)
+		if err != nil {
+			return fmt.Errorf("archive %s: %w", rel, err)
+		}
+		baseDir := manifest.ArchiveBaseDir(rel)
+		for _, st := range archive.Stories {
+			if err := checkRefExistsFrom(fsys, baseDir, st.Link, "story"); err != nil {
+				return fmt.Errorf("archive %s: %w", rel, err)
+			}
+			if st.Thumbnail != "" {
+				if err := checkRefExistsFrom(fsys, baseDir, st.Thumbnail, "thumbnail"); err != nil {
+					return fmt.Errorf("archive %s: %w", rel, err)
+				}
+			}
+		}
+	}
 	return nil
 }
 
 func checkRefExists(fsys fs.FS, ref, kind string) error {
-	rel, ok := manifest.LocalRefRelPath(ref)
+	return checkRefExistsFrom(fsys, "", ref, kind)
+}
+
+func checkRefExistsFrom(fsys fs.FS, baseDir, ref, kind string) error {
+	rel, ok := manifest.LocalRefRelPathFrom(baseDir, ref)
 	if !ok {
 		return nil
 	}
@@ -391,11 +434,16 @@ func (s *Server) route(rel string) (*sourceHost, string, bool) {
 		return nil, "", false
 	}
 	name, sub, hasSlash := strings.Cut(rel, "/")
-	host, ok := s.sources[name]
-	if !ok || !hasSlash || sub == "" {
-		return nil, "", false
+	if host, ok := s.sources[name]; ok {
+		if !hasSlash || sub == "" {
+			return nil, "", false
+		}
+		return host, sub, true
 	}
-	return host, sub, true
+	if s.hub != nil {
+		return s.hub, rel, true
+	}
+	return nil, "", false
 }
 
 type sourceIndexEntry struct {
@@ -405,12 +453,25 @@ type sourceIndexEntry struct {
 }
 
 type sourceIndex struct {
-	Sources []sourceIndexEntry `json:"sources"`
+	Manifest          string             `json:"manifest,omitempty"`
+	ManifestEncrypted bool               `json:"manifestEncrypted,omitempty"`
+	Sources           []sourceIndexEntry `json:"sources"`
 }
 
 // serveIndex lists the hosted sub-sources of a multi-source root at "/".
 func (s *Server) serveIndex(w http.ResponseWriter, r *http.Request) {
 	index := sourceIndex{Sources: make([]sourceIndexEntry, 0, len(s.order))}
+	if s.hub != nil {
+		index.Manifest = "/manifest.json"
+		switch s.cfg.Mode {
+		case ModeProxy:
+			index.ManifestEncrypted = s.cfg.EncryptManifest
+		case ModeEncrypted:
+			if data, err := fs.ReadFile(s.hub.fsys, "manifest.json"); err == nil {
+				index.ManifestEncrypted = envelope.IsEnvelope(data)
+			}
+		}
+	}
 	for _, name := range s.order {
 		host := s.sources[name]
 		entry := sourceIndexEntry{
@@ -520,7 +581,7 @@ func (s *Server) serveEncrypted(host *sourceHost, w http.ResponseWriter, r *http
 		http.NotFound(w, r)
 		return
 	}
-	isEnvelopePath := rel == "manifest.json" || strings.HasSuffix(strings.ToLower(rel), ".encrypted")
+	isEnvelopePath := rel == "manifest.json" || strings.HasSuffix(strings.ToLower(rel), ".encrypted") || strings.HasSuffix(strings.ToLower(rel), ".json")
 	if isEnvelopePath {
 		rs, ok := f.(io.ReadSeeker)
 		if !ok {

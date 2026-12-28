@@ -275,6 +275,7 @@ func titleDateKey(title, published string) string {
 func cloneManifest(m *manifest.Manifest) *manifest.Manifest {
 	cp := *m
 	cp.Stories = append([]manifest.Story(nil), m.Stories...)
+	cp.Archives = append([]manifest.ArchiveEntry(nil), m.Archives...)
 	return &cp
 }
 

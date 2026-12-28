@@ -146,6 +146,13 @@ func RewriteRefForDecryption(ref string) string {
 // LocalRefRelPath returns the clean slash-separated path inside a source for a
 // local relative reference, rejecting references that escape the root.
 func LocalRefRelPath(ref string) (string, bool) {
+	return LocalRefRelPathFrom("", ref)
+}
+
+// LocalRefRelPathFrom resolves a local relative reference relative to a
+// slash-separated base directory inside the source root ("" or "." for the
+// root), rejecting references that escape the source root.
+func LocalRefRelPathFrom(baseDir, ref string) (string, bool) {
 	if !IsLocalRelativeRef(ref) {
 		return "", false
 	}
@@ -157,11 +164,14 @@ func LocalRefRelPath(ref string) (string, bool) {
 		base = unescaped
 	}
 	base = strings.ReplaceAll(base, "\\", "/")
-	cleaned := path.Clean(base)
-	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
+	joined := path.Clean(base)
+	if baseDir != "" && baseDir != "." {
+		joined = path.Clean(path.Join(baseDir, base))
+	}
+	if joined == "." || joined == ".." || strings.HasPrefix(joined, "../") || strings.HasPrefix(joined, "/") {
 		return "", false
 	}
-	return cleaned, true
+	return joined, true
 }
 
 // LocalRefPath resolves a local relative reference under root.

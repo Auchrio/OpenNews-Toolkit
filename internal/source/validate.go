@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/Auchrio/opennews-toolkit/internal/collection"
 	"github.com/Auchrio/opennews-toolkit/internal/envelope"
 	"github.com/Auchrio/opennews-toolkit/internal/manifest"
 	"github.com/Auchrio/opennews-toolkit/internal/media"
@@ -36,6 +37,8 @@ type ValidateResult struct {
 	Warnings          []ValidationIssue `json:"warnings,omitempty"`
 	ManifestEncrypted bool              `json:"manifestEncrypted,omitempty"`
 	Stories           int               `json:"stories"`
+	Archives          int               `json:"archives,omitempty"`
+	Sources           int               `json:"sources,omitempty"`
 }
 
 func checkEnvelopeBytes(passphrase string, data []byte) ([]byte, *envelope.Envelope, string, string) {
@@ -60,8 +63,65 @@ func checkEnvelopeBytes(passphrase string, data []byte) ([]byte, *envelope.Envel
 }
 
 // Validate checks manifest structure, references, encrypted flags, and with
-// Deep decrypts and validates every envelope.
+// Deep decrypts and validates every envelope. When paths.Root is a hub or
+// multi-source collection, every sub-source and the hub manifest are validated.
 func Validate(paths Paths, opts ValidateOptions) (*ValidateResult, error) {
+	layout, err := collection.Discover(paths.Root)
+	if err == nil && layout.Multi {
+		return validateCollection(layout, opts)
+	}
+	return validateSource(paths, opts)
+}
+
+func validateCollection(layout *collection.Layout, opts ValidateOptions) (*ValidateResult, error) {
+	type sourceUnit struct {
+		name  string
+		paths Paths
+	}
+	var units []sourceUnit
+	if layout.Hub {
+		units = append(units, sourceUnit{
+			name:  "",
+			paths: Paths{Root: layout.Root, ManifestPath: filepath.Join(layout.Root, "manifest.json")},
+		})
+	}
+	for _, name := range layout.Names {
+		dir := filepath.Join(layout.Root, name)
+		units = append(units, sourceUnit{
+			name:  name,
+			paths: Paths{Root: dir, ManifestPath: filepath.Join(dir, "manifest.json")},
+		})
+	}
+	res := &ValidateResult{OK: true, Sources: len(units)}
+	prefixIssues := func(name string, issues []ValidationIssue) []ValidationIssue {
+		if name == "" {
+			return issues
+		}
+		for i := range issues {
+			if issues[i].Path != "" {
+				issues[i].Path = name + "/" + issues[i].Path
+			} else {
+				issues[i].Path = name + "/manifest.json"
+			}
+		}
+		return issues
+	}
+	for _, unit := range units {
+		sub, err := validateSource(unit.paths, opts)
+		if err != nil {
+			return nil, fmt.Errorf("source %q: %w", unit.name, err)
+		}
+		res.OK = res.OK && sub.OK
+		res.Errors = append(res.Errors, prefixIssues(unit.name, sub.Errors)...)
+		res.Warnings = append(res.Warnings, prefixIssues(unit.name, sub.Warnings)...)
+		res.ManifestEncrypted = res.ManifestEncrypted || sub.ManifestEncrypted
+		res.Stories += sub.Stories
+		res.Archives += sub.Archives
+	}
+	return res, nil
+}
+
+func validateSource(paths Paths, opts ValidateOptions) (*ValidateResult, error) {
 	res := &ValidateResult{OK: true}
 	addErr := func(code, storyID, p, msg string) {
 		res.Errors = append(res.Errors, ValidationIssue{Severity: "error", Code: code, StoryID: storyID, Path: p, Message: msg})
@@ -159,8 +219,14 @@ func Validate(paths Paths, opts ValidateOptions) (*ValidateResult, error) {
 		}
 	}
 
-	for i := range m.Stories {
-		s := &m.Stories[i]
+	validateStory := func(s *manifest.Story, baseDir string) {
+		resolveRef := func(ref string) (string, string, bool) {
+			rel, ok := manifest.LocalRefRelPathFrom(baseDir, ref)
+			if !ok {
+				return "", "", false
+			}
+			return filepath.Join(paths.Root, filepath.FromSlash(rel)), rel, true
+		}
 		sid := s.ID
 		if sid == "" {
 			addErr("missing-id", "", s.Link, "story is missing id")
@@ -201,7 +267,7 @@ func Validate(paths Paths, opts ValidateOptions) (*ValidateResult, error) {
 
 		var storyAbs, storyRel string
 		if s.Link != "" {
-			if abs, rel, ok := paths.ResolveRef(s.Link); ok {
+			if abs, rel, ok := resolveRef(s.Link); ok {
 				storyAbs, storyRel = abs, rel
 				if _, err := os.Stat(abs); err != nil {
 					if os.IsNotExist(err) {
@@ -219,7 +285,7 @@ func Validate(paths Paths, opts ValidateOptions) (*ValidateResult, error) {
 
 		var thumbRel string
 		if s.Thumbnail != "" {
-			if abs, rel, ok := paths.ResolveRef(s.Thumbnail); ok {
+			if abs, rel, ok := resolveRef(s.Thumbnail); ok {
 				thumbRel = rel
 				if _, err := os.Stat(abs); err != nil {
 					if os.IsNotExist(err) {
@@ -237,23 +303,23 @@ func Validate(paths Paths, opts ValidateOptions) (*ValidateResult, error) {
 		}
 
 		if !opts.Deep || storyAbs == "" {
-			continue
+			return
 		}
 		data, err := os.ReadFile(storyAbs)
 		if err != nil {
-			continue // existence already reported
+			return // existence already reported
 		}
-		kind := manifest.ContentKindForPath(s.Link)
+		kind := s.ContentKind()
 
 		if s.IsEncrypted() {
 			if !envelope.IsEnvelope(data) {
 				addErr("not-an-envelope", sid, storyRel, "encrypted story file is not an opennews-aes-gcm-v1 envelope")
-				continue
+				return
 			}
 			plain, env, code, msg := checkEnvelopeBytes(opts.Passphrase, data)
 			if code != "" {
 				addErr(code, sid, storyRel, msg)
-				continue
+				return
 			}
 			if env.MediaType != "" {
 				addWarn("unexpected-media-type", sid, storyRel, "text story envelope should omit mediaType")
@@ -276,19 +342,19 @@ func Validate(paths Paths, opts ValidateOptions) (*ValidateResult, error) {
 			if thumbRel != "" && strings.HasSuffix(stripQueryPath(thumbRel), ".encrypted") {
 				validateAsset(thumbRel, sid, true)
 			}
-			continue
+			return
 		}
 
 		// Not marked encrypted.
 		if envelope.IsEnvelope(data) {
 			addWarn("file-is-envelope", sid, storyRel, "story file contains an encrypted envelope but is not marked encrypted")
 			if opts.Passphrase == "" {
-				continue
+				return
 			}
 			plain, env, code, msg := checkEnvelopeBytes(opts.Passphrase, data)
 			if code != "" {
 				addErr(code, sid, storyRel, msg)
-				continue
+				return
 			}
 			if env.MediaType != "" {
 				addWarn("unexpected-media-type", sid, storyRel, "text story envelope should omit mediaType")
@@ -314,6 +380,77 @@ func Validate(paths Paths, opts ValidateOptions) (*ValidateResult, error) {
 		}
 		if thumbRel != "" && strings.HasSuffix(stripQueryPath(thumbRel), ".encrypted") {
 			validateAsset(thumbRel, sid, true)
+		}
+	}
+
+	for i := range m.Stories {
+		validateStory(&m.Stories[i], "")
+	}
+
+	for i := range m.Archives {
+		entry := m.Archives[i]
+		if !manifest.IsLocalRelativeRef(entry.URL) {
+			if manifest.IsRemoteRef(entry.URL) {
+				addWarn("non-local-archive", "", entry.URL, "archive is not a local relative path; existence not checked")
+			} else {
+				addErr("invalid-archive", "", entry.URL, "archive must be a local relative path under the source root")
+			}
+			continue
+		}
+		archiveRel, ok := manifest.LocalRefRelPath(entry.URL)
+		if !ok {
+			addErr("invalid-archive", "", entry.URL, "archive must be a local relative path under the source root")
+			continue
+		}
+		archiveAbs := filepath.Join(paths.Root, filepath.FromSlash(archiveRel))
+		data, err := os.ReadFile(archiveAbs)
+		if err != nil {
+			if os.IsNotExist(err) {
+				addErr("missing-archive-file", "", archiveRel, fmt.Sprintf("archive file %s does not exist", archiveRel))
+			} else {
+				addErr("read-archive-file", "", archiveRel, err.Error())
+			}
+			continue
+		}
+		plainArchive := data
+		if envelope.IsEnvelope(data) {
+			env, perr := envelope.Parse(data)
+			if perr != nil {
+				addErr("invalid-archive-envelope", "", archiveRel, perr.Error())
+				continue
+			}
+			if verr := env.Validate(); verr != nil {
+				addErr("invalid-archive-envelope", "", archiveRel, verr.Error())
+				continue
+			}
+			if env.MediaType != "" {
+				addWarn("unexpected-media-type", "", archiveRel, "encrypted archive envelope should omit mediaType")
+			}
+			if opts.Passphrase == "" {
+				if opts.Deep {
+					addErr("missing-passphrase", "", archiveRel, "archive is encrypted; provide a passphrase to validate it")
+				} else {
+					addWarn("missing-passphrase", "", archiveRel, "archive is encrypted; provide a passphrase to validate its stories")
+				}
+				continue
+			}
+			decrypted, derr := envelope.Decrypt(opts.Passphrase, env)
+			if derr != nil {
+				addErr("archive-decryption-failed", "", archiveRel, derr.Error())
+				continue
+			}
+			plainArchive = decrypted
+		}
+		archive, aerr := manifest.ParseArchive(plainArchive)
+		if aerr != nil {
+			addErr("invalid-archive", "", archiveRel, aerr.Error())
+			continue
+		}
+		res.Archives++
+		baseDir := manifest.ArchiveBaseDir(archiveRel)
+		for j := range archive.Stories {
+			validateStory(&archive.Stories[j], baseDir)
+			res.Stories++
 		}
 	}
 

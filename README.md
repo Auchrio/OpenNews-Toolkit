@@ -85,6 +85,44 @@ onkit remove <id-or-source-url> --delete-assets
 | `onkit decrypt <publish> --out <dir>` | Restore plaintext files from a publish directory |
 | `onkit serve [dir]` | Host a source over HTTP (`plain`, `encrypted`, `proxy`) |
 
+### Collections, hubs, and archives
+
+`onkit` handles both a single source directory and a scraper-style collection:
+
+```text
+output/
+  manifest.json        # hub: source.recommendedSources -> ./nyt/manifest.json, ./wsj/...
+  nyt/
+    manifest.json      # recent stories in "stories", older chunks in "archives"
+    stories/
+    images/
+    archive/           # e.g. 2025.json referenced by manifest "archives"
+  wsj/
+    manifest.json
+    ...
+```
+
+- A root `manifest.json` whose `source.recommendedSources` point at local
+  sub-source manifests (for example `./nyt/manifest.json`) is a **hub
+  manifest**. The hub is a regular source for the reader (it advertises
+  recommendations) and the subdirectories are separate sources.
+- Manifests can list archive files in a top-level `archives` array. Entries may
+  be strings (`"./archive/2025.json"`) or objects (`{"url": "..."}` /
+  `{"link": "..."}`). Each archive file is either a JSON array of story objects
+  or an object with a `stories` array. Relative links inside an archive resolve
+  against the archive file URL, so links in `archive/2025.json` usually start
+  with `../stories/...`.
+- `validate`, `list`, `autofill`, `encrypt`, and `decrypt` accept a single
+  source or a collection root; on a collection root they process the hub
+  manifest and every sub-source.
+- `encrypt` encrypts archive files the same way as manifests: with
+  `--encrypt-manifest` they become `opennews-aes-gcm-v1` envelopes at the same
+  paths and archive story links are rewritten to `.encrypted`. Without
+  `--encrypt-manifest` the archive JSON stays plaintext with rewritten links.
+  `decrypt` restores both.
+- Story `format: "html"` and `type: "html"` hints are honored in addition to
+  `.html`/`.htm` link extensions.
+
 ### Common flags
 
 ```text
@@ -171,21 +209,28 @@ onkit serve ./source --mode proxy --addr :8080 \
 
 #### Hosting multiple sources
 
-A directory that has no `manifest.json` of its own but contains immediate
-subdirectories that each have one is hosted as a **multi-source root**. Every
-sub-source is mounted under its directory name in all three modes:
+A directory that contains immediate subdirectories that each have a
+`manifest.json` is hosted as a **multi-source root**. Every sub-source is
+mounted under its directory name in all three modes:
 
 ```text
 collection/
+  manifest.json                 # optional hub manifest
   daily-example/manifest.json
   weekly-review/manifest.json
 ```
+
+If the root also has a `manifest.json` whose `source.recommendedSources` point
+at local sub-source manifests (for example `./daily-example/manifest.json`), it
+is served as the hub at `/manifest.json` in addition to the sub-sources. Without
+such a hub, the root itself must not have a `manifest.json`.
 
 ```sh
 onkit serve ./collection --mode proxy --addr :8080 \
   --key-env OPENNEWS_SOURCE_KEY --encrypt-manifest
 
 # GET http://localhost:8080/                              -> JSON index
+# GET http://localhost:8080/manifest.json                 -> hub (when present)
 # GET http://localhost:8080/daily-example/manifest.json
 # GET http://localhost:8080/weekly-review/manifest.json
 ```
@@ -193,8 +238,13 @@ onkit serve ./collection --mode proxy --addr :8080 \
 - Relative references inside each sub-source resolve against that sub-source's
   manifest URL (`/daily-example/manifest.json`), so
   `./stories/x.html.encrypted` maps to `/daily-example/stories/x.html.encrypted`.
+  Archive files and archive story links resolve the same way.
 - `GET /` returns a JSON index of hosted sources:
-  `{"sources":[{"name":"daily-example","manifest":"/daily-example/manifest.json","manifestEncrypted":true}]}`.
+  `{"manifest":"/manifest.json","sources":[{"name":"daily-example","manifest":"/daily-example/manifest.json","manifestEncrypted":true}]}`
+  (the `manifest` fields appear when a hub manifest is served).
+- In `proxy` mode archive files referenced by a manifest are rewritten and
+  encrypted like manifests: story links inside them gain `.encrypted`, and with
+  `--encrypt-manifest` the archive JSON response itself is an envelope.
 - Unknown source prefixes, paths without a source prefix, and traversal
   attempts return `404`.
 - One passphrase applies to every sub-source by default. To use different keys:
@@ -205,6 +255,9 @@ onkit serve ./collection --mode proxy --addr :8080 \
   - with `--key-file PATH`, pointing `PATH` at a directory reads one file per
     source named after the source (`<PATH>/beta`);
   - `--key-stdin` and `--key` apply one passphrase to every source.
+- A hub `manifest.json` (when present) uses the shared passphrase (or the
+  default `NAME` variable for `--key-env`); per-source overrides apply to the
+  sub-sources.
 - In `encrypted` mode `--verify-key` verifies every sub-source with its
   passphrase.
 
@@ -232,9 +285,10 @@ The default command is:
 onkit serve /source --mode proxy --addr :8080 --encrypt-manifest --key-env OPENNEWS_SOURCE_KEY
 ```
 
-Mounting a multi-source root (a directory of source subdirectories) at
-`/source` works with the same command: each subdirectory is served at
-`/<subdir>/manifest.json` and `/` returns the source index (see
+Mounting a multi-source root (a directory of source subdirectories, optionally
+with a hub `manifest.json`) at `/source` works with the same command: each
+subdirectory is served at `/<subdir>/manifest.json`, a hub manifest is served at
+`/manifest.json`, and `/` returns the source index (see
 [Hosting multiple sources](#hosting-multiple-sources)); per-source keys can be
 supplied with `OPENNEWS_SOURCE_KEY_<SOURCE>` variables such as
 `OPENNEWS_SOURCE_KEY_DAILY_EXAMPLE`.
@@ -344,8 +398,9 @@ Layout:
 
 ```text
 cmd/onkit/            CLI commands
+internal/collection/  single-source, multi-source, and hub discovery
 internal/envelope/    opennews-aes-gcm-v1 envelope crypto
-internal/manifest/    manifest load/normalize/save and URL rewriting
+internal/manifest/    manifest/archive load/normalize/save and URL rewriting
 internal/metadata/    HTML/Markdown metadata extraction and merging
 internal/media/       MIME helpers
 internal/source/      init/add/add-dir/remove/autofill/list/validate/encrypt/decrypt

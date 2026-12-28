@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/Auchrio/opennews-toolkit/internal/collection"
 	"github.com/Auchrio/opennews-toolkit/internal/envelope"
 	"github.com/Auchrio/opennews-toolkit/internal/manifest"
 	"github.com/Auchrio/opennews-toolkit/internal/metadata"
@@ -23,6 +24,7 @@ type AutofillOptions struct {
 
 // AutofillItem reports metadata filling for one manifest story.
 type AutofillItem struct {
+	Source  string              `json:"source,omitempty"`
 	ID      string              `json:"id,omitempty"`
 	Link    string              `json:"link"`
 	Report  metadata.FillReport `json:"report"`
@@ -33,6 +35,7 @@ type AutofillItem struct {
 
 // DiscoveredFile is a loose story file not listed in the manifest.
 type DiscoveredFile struct {
+	Source string          `json:"source,omitempty"`
 	File   string          `json:"file"`
 	Result metadata.Result `json:"result"`
 }
@@ -61,6 +64,29 @@ func discoverLooseFiles(paths Paths, m *manifest.Manifest, recursive bool, opts 
 	for _, s := range m.Stories {
 		if rel, ok := manifest.LocalRefRelPath(s.Link); ok {
 			manifestRels[baseAssetRel(rel)] = true
+		}
+	}
+	for _, entry := range m.Archives {
+		if !manifest.IsLocalRelativeRef(entry.URL) {
+			continue
+		}
+		archiveRel, ok := manifest.LocalRefRelPath(entry.URL)
+		if !ok {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(paths.Root, filepath.FromSlash(archiveRel)))
+		if err != nil || envelope.IsEnvelope(data) {
+			continue
+		}
+		archive, err := manifest.ParseArchive(data)
+		if err != nil {
+			continue
+		}
+		baseDir := manifest.ArchiveBaseDir(archiveRel)
+		for _, s := range archive.Stories {
+			if rel, ok := manifest.LocalRefRelPathFrom(baseDir, s.Link); ok {
+				manifestRels[baseAssetRel(rel)] = true
+			}
 		}
 	}
 	var out []DiscoveredFile
@@ -106,8 +132,57 @@ func discoverLooseFiles(paths Paths, m *manifest.Manifest, recursive bool, opts 
 }
 
 // Autofill fills missing metadata for stories listed in the manifest and
-// reports loose story files found in the folder.
+// reports loose story files found in the folder. For a hub or multi-source
+// collection, every source is autofilled.
 func Autofill(paths Paths, opts AutofillOptions) (*AutofillResult, error) {
+	layout, err := collection.Discover(paths.Root)
+	if err == nil && layout.Multi {
+		return autofillCollection(layout, opts)
+	}
+	return autofillSource(paths, opts)
+}
+
+func autofillCollection(layout *collection.Layout, opts AutofillOptions) (*AutofillResult, error) {
+	type unit struct {
+		name string
+		root string
+	}
+	var units []unit
+	if layout.Hub {
+		units = append(units, unit{name: "", root: layout.Root})
+	}
+	for _, name := range layout.Names {
+		units = append(units, unit{name: name, root: filepath.Join(layout.Root, name)})
+	}
+	result := &AutofillResult{
+		Items:      make([]AutofillItem, 0),
+		DryRun:     opts.DryRun,
+		Changed:    false,
+		Discovered: nil,
+	}
+	for _, u := range units {
+		srcPaths := Paths{Root: u.root, ManifestPath: filepath.Join(u.root, "manifest.json")}
+		sub, err := autofillSource(srcPaths, opts)
+		if err != nil {
+			if u.name != "" {
+				return nil, fmt.Errorf("source %q: %w", u.name, err)
+			}
+			return nil, err
+		}
+		result.Changed = result.Changed || sub.Changed
+		for _, item := range sub.Items {
+			item.Source = u.name
+			result.Items = append(result.Items, item)
+		}
+		for _, discovered := range sub.Discovered {
+			discovered.Source = u.name
+			result.Discovered = append(result.Discovered, discovered)
+		}
+	}
+	return result, nil
+}
+
+func autofillSource(paths Paths, opts AutofillOptions) (*AutofillResult, error) {
 	if !opts.DryRun {
 		lock, err := AcquireLock(paths.Root)
 		if err != nil {
@@ -129,7 +204,7 @@ func Autofill(paths Paths, opts AutofillOptions) (*AutofillResult, error) {
 			result.Items = append(result.Items, item)
 			continue
 		}
-		kind := manifest.ContentKindForPath(story.Link)
+		kind := story.ContentKind()
 		if kind == "" {
 			item.Error = fmt.Sprintf("unsupported story format %q", story.Link)
 			result.Items = append(result.Items, item)

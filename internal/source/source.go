@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/Auchrio/opennews-toolkit/internal/collection"
+	"github.com/Auchrio/opennews-toolkit/internal/envelope"
 	"github.com/Auchrio/opennews-toolkit/internal/manifest"
 	"github.com/Auchrio/opennews-toolkit/internal/metadata"
 )
@@ -69,6 +71,7 @@ type ListResult struct {
 
 // ListRow is one row of `onkit list`.
 type ListRow struct {
+	Source    string `json:"source,omitempty"`
 	ID        string `json:"id"`
 	Format    string `json:"format"`
 	Encrypted bool   `json:"encrypted"`
@@ -76,23 +79,76 @@ type ListRow struct {
 	Title     string `json:"title"`
 }
 
-// List returns the stories in the manifest as compact rows.
+// List returns the stories in the manifest (and plaintext archives) as compact
+// rows. For a hub or multi-source collection, every source is listed.
 func List(paths Paths) (*ListResult, error) {
+	layout, err := collection.Discover(paths.Root)
+	if err == nil && layout.Multi {
+		res := &ListResult{Stories: make([]ListRow, 0)}
+		if layout.Hub {
+			rows, err := listSource(Paths{Root: layout.Root, ManifestPath: filepath.Join(layout.Root, "manifest.json")})
+			if err != nil {
+				return nil, err
+			}
+			res.Stories = append(res.Stories, rows...)
+		}
+		for _, name := range layout.Names {
+			dir := filepath.Join(layout.Root, name)
+			rows, err := listSource(Paths{Root: dir, ManifestPath: filepath.Join(dir, "manifest.json")})
+			if err != nil {
+				return nil, fmt.Errorf("source %q: %w", name, err)
+			}
+			for i := range rows {
+				rows[i].Source = name
+			}
+			res.Stories = append(res.Stories, rows...)
+		}
+		return res, nil
+	}
+	rows, err := listSource(paths)
+	if err != nil {
+		return nil, err
+	}
+	return &ListResult{Stories: rows}, nil
+}
+
+func listSource(paths Paths) ([]ListRow, error) {
 	m, err := paths.LoadManifest()
 	if err != nil {
 		return nil, err
 	}
-	res := &ListResult{Stories: make([]ListRow, 0, len(m.Stories))}
-	for _, s := range m.Stories {
-		res.Stories = append(res.Stories, ListRow{
-			ID:        s.ID,
-			Format:    s.LinkFormat(),
-			Encrypted: s.IsEncrypted(),
-			Published: s.PublishedAt,
-			Title:     s.Title,
-		})
+	rows := make([]ListRow, 0, len(m.Stories))
+	appendRows := func(stories []manifest.Story) {
+		for _, s := range stories {
+			rows = append(rows, ListRow{
+				ID:        s.ID,
+				Format:    s.LinkFormat(),
+				Encrypted: s.IsEncrypted(),
+				Published: s.PublishedAt,
+				Title:     s.Title,
+			})
+		}
 	}
-	return res, nil
+	appendRows(m.Stories)
+	for _, entry := range m.Archives {
+		if !manifest.IsLocalRelativeRef(entry.URL) {
+			continue
+		}
+		archiveRel, ok := manifest.LocalRefRelPath(entry.URL)
+		if !ok {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(paths.Root, filepath.FromSlash(archiveRel)))
+		if err != nil || envelope.IsEnvelope(data) {
+			continue
+		}
+		archive, err := manifest.ParseArchive(data)
+		if err != nil {
+			continue
+		}
+		appendRows(archive.Stories)
+	}
+	return rows, nil
 }
 
 // writeFileAtomic writes data to dst via a temp file in the same directory.

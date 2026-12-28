@@ -20,6 +20,10 @@ func (s *Server) serveProxy(host *sourceHost, w http.ResponseWriter, r *http.Req
 		s.serveProxyManifest(host, w, r)
 		return
 	}
+	if host.archivePaths[rel] {
+		s.serveProxyArchive(host, w, r, rel)
+		return
+	}
 	if strings.HasSuffix(rel, ".encrypted") {
 		s.serveProxyEncrypted(host, w, r, rel)
 		return
@@ -155,6 +159,80 @@ func (s *Server) serveProxyManifest(host *sourceHost, w http.ResponseWriter, r *
 func hashHex(data []byte) string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
+}
+
+// proxyArchiveBytes produces an archive file response body with rewritten
+// .encrypted story, thumbnail, and image references. Archive story links and
+// thumbnails resolve relative to the archive file URL, so relative references
+// are rewritten in place.
+func (s *Server) proxyArchiveBytes(host *sourceHost, rel string) ([]byte, error) {
+	data, err := fs.ReadFile(host.fsys, rel)
+	if err != nil {
+		return nil, err
+	}
+	if envelope.IsEnvelope(data) {
+		return nil, fmt.Errorf("archive %s is not plaintext", rel)
+	}
+	archive, err := manifest.ParseArchive(data)
+	if err != nil {
+		return nil, err
+	}
+	rewriteOpts := manifest.RewriteOptions{EncryptRemote: s.cfg.EncryptRemote}
+	rewriteArchiveRef := func(ref string) string {
+		if manifest.IsLocalRelativeRef(ref) || (s.cfg.EncryptRemote && manifest.IsRemoteRef(ref)) {
+			return manifest.RewriteURL(ref, manifest.RewriteEncrypt, rewriteOpts)
+		}
+		return ref
+	}
+	for i := range archive.Stories {
+		st := &archive.Stories[i]
+		if manifest.IsLocalRelativeRef(st.Link) {
+			st.Link = rewriteArchiveRef(st.Link)
+			st.Encrypted = true
+		} else if strings.HasSuffix(stripQuery(st.Link), ".encrypted") {
+			st.Encrypted = true
+		}
+		if st.Thumbnail != "" {
+			st.Thumbnail = rewriteArchiveRef(st.Thumbnail)
+		}
+	}
+	return archive.MarshalIndent()
+}
+
+func (s *Server) serveProxyArchive(host *sourceHost, w http.ResponseWriter, r *http.Request, rel string) {
+	plain, err := s.proxyArchiveBytes(host, rel)
+	if err != nil {
+		http.Error(w, "archive unavailable", http.StatusInternalServerError)
+		return
+	}
+	var body []byte
+	if s.cfg.EncryptManifest {
+		key := "archive|" + host.name + "|" + rel + "|" + hashHex(plain) + "|" + host.keyFingerprint + "|enc"
+		if !s.cfg.NoCache {
+			if cached, ok := s.cache.Get(key); ok {
+				writeJSONResponse(w, r, cached)
+				return
+			}
+		}
+		s.sem <- struct{}{}
+		env, encErr := envelope.Encrypt(host.passphrase, plain, "")
+		<-s.sem
+		if encErr != nil {
+			http.Error(w, "encryption failed", http.StatusInternalServerError)
+			return
+		}
+		body, err = env.Marshal()
+		if err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		if !s.cfg.NoCache {
+			s.cache.Put(key, body)
+		}
+	} else {
+		body = plain
+	}
+	writeJSONResponse(w, r, body)
 }
 
 func (s *Server) serveProxyEncrypted(host *sourceHost, w http.ResponseWriter, r *http.Request, rel string) {

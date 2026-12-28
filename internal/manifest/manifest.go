@@ -26,6 +26,15 @@ type Source struct {
 	Extra              map[string]json.RawMessage `json:"-"`
 }
 
+// ArchiveEntry is one entry in a manifest's "archives" array. It is either a
+// bare URL string or an object with a "url" or "link" field.
+type ArchiveEntry struct {
+	URL   string
+	Bare  bool // written as a bare string
+	Key   string
+	Extra map[string]json.RawMessage
+}
+
 // Story is one entry in a standard manifest. Known fields are normalized while
 // unknown fields are retained in Extra.
 type Story struct {
@@ -44,10 +53,11 @@ type Story struct {
 
 // Manifest is a normalized standard OpenNews manifest.
 type Manifest struct {
-	Source  Source                     `json:"source"`
-	Stories []Story                    `json:"stories"`
-	Extra   map[string]json.RawMessage `json:"-"`
-	Legacy  bool                       `json:"-"`
+	Source   Source                     `json:"source"`
+	Stories  []Story                    `json:"stories"`
+	Archives []ArchiveEntry             `json:"archives,omitempty"`
+	Extra    map[string]json.RawMessage `json:"-"`
+	Legacy   bool                       `json:"-"`
 }
 
 var sourceKnown = map[string]bool{
@@ -111,13 +121,80 @@ func parseStandard(top map[string]json.RawMessage) (*Manifest, error) {
 			m.Stories = append(m.Stories, story)
 		}
 	}
+	if raw, ok := top["archives"]; ok && !isJSONNull(raw) {
+		entries, err := parseArchivesRaw(raw)
+		if err != nil {
+			return nil, err
+		}
+		m.Archives = entries
+	}
 	for key, raw := range top {
-		if key == "source" || key == "stories" {
+		if key == "source" || key == "stories" || key == "archives" {
 			continue
 		}
 		m.Extra[key] = raw
 	}
 	return m, nil
+}
+
+func parseArchivesRaw(raw json.RawMessage) ([]ArchiveEntry, error) {
+	var list []json.RawMessage
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return nil, fmt.Errorf("manifest: archives must be an array: %w", err)
+	}
+	entries := make([]ArchiveEntry, 0, len(list))
+	for i, item := range list {
+		entry, err := parseArchiveEntry(item)
+		if err != nil {
+			return nil, fmt.Errorf("manifest: archive %d: %w", i, err)
+		}
+		entries = append(entries, entry)
+	}
+	return entries, nil
+}
+
+func parseArchiveEntry(raw json.RawMessage) (ArchiveEntry, error) {
+	if isJSONNull(raw) {
+		return ArchiveEntry{}, fmt.Errorf("archive entry must be a string or object")
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) > 0 && trimmed[0] == '"' {
+		var value string
+		if err := json.Unmarshal(trimmed, &value); err != nil {
+			return ArchiveEntry{}, fmt.Errorf("archive entry must be a string")
+		}
+		return ArchiveEntry{URL: value, Bare: true}, nil
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &fields); err != nil || fields == nil {
+		return ArchiveEntry{}, fmt.Errorf("archive entry must be a string or object")
+	}
+	entry := ArchiveEntry{Key: "url", Extra: make(map[string]json.RawMessage)}
+	for _, key := range []string{"url", "link"} {
+		value, ok := fields[key]
+		if !ok {
+			continue
+		}
+		var text string
+		if err := decodeString(value, "archives."+key, &text); err != nil {
+			return ArchiveEntry{}, err
+		}
+		if text != "" {
+			entry.URL = text
+			entry.Key = key
+			break
+		}
+	}
+	if entry.URL == "" {
+		return ArchiveEntry{}, fmt.Errorf("archive object must have a string url or link")
+	}
+	for key, value := range fields {
+		if key == "url" || key == "link" {
+			continue
+		}
+		entry.Extra[key] = value
+	}
+	return entry, nil
 }
 
 func parseLegacy(top map[string]json.RawMessage) (*Manifest, error) {
@@ -132,6 +209,14 @@ func parseLegacy(top map[string]json.RawMessage) (*Manifest, error) {
 	}
 	sort.Strings(keys)
 	for _, id := range keys {
+		if id == "archives" {
+			entries, err := parseArchivesRaw(top[id])
+			if err != nil {
+				return nil, err
+			}
+			m.Archives = entries
+			continue
+		}
 		story, err := parseStoryRaw(top[id], id)
 		if err != nil {
 			return nil, fmt.Errorf("manifest: legacy story %q: %w", id, err)
@@ -282,7 +367,7 @@ func isJSONNull(raw json.RawMessage) bool {
 func (m Manifest) MarshalJSON() ([]byte, error) {
 	out := make(map[string]json.RawMessage)
 	for key, raw := range m.Extra {
-		if key == "source" || key == "stories" || raw == nil {
+		if key == "source" || key == "stories" || key == "archives" || raw == nil {
 			continue
 		}
 		out[key] = raw
@@ -306,7 +391,49 @@ func (m Manifest) MarshalJSON() ([]byte, error) {
 		return nil, err
 	}
 	out["stories"] = storiesRaw
+	if len(m.Archives) > 0 {
+		archivesRaw, err := marshalArchives(m.Archives)
+		if err != nil {
+			return nil, err
+		}
+		out["archives"] = archivesRaw
+	}
 	return json.Marshal(out)
+}
+
+func marshalArchives(entries []ArchiveEntry) (json.RawMessage, error) {
+	list := make([]json.RawMessage, 0, len(entries))
+	for _, entry := range entries {
+		if entry.Bare {
+			raw, err := json.Marshal(entry.URL)
+			if err != nil {
+				return nil, err
+			}
+			list = append(list, raw)
+			continue
+		}
+		obj := make(map[string]json.RawMessage)
+		for key, raw := range entry.Extra {
+			if raw != nil {
+				obj[key] = raw
+			}
+		}
+		key := entry.Key
+		if key == "" {
+			key = "url"
+		}
+		rawURL, err := json.Marshal(entry.URL)
+		if err != nil {
+			return nil, err
+		}
+		obj[key] = rawURL
+		raw, err := json.Marshal(obj)
+		if err != nil {
+			return nil, err
+		}
+		list = append(list, raw)
+	}
+	return json.Marshal(list)
 }
 
 func (s Source) marshalRaw() (json.RawMessage, error) {
@@ -455,8 +582,31 @@ func (s Story) IsEncrypted() bool {
 	return strings.HasSuffix(link, ".encrypted")
 }
 
+// ContentKind returns the story format, honoring the optional OpenNews "format"
+// or "type" hints before falling back to the link extension.
+func (s Story) ContentKind() ContentKind {
+	for _, key := range []string{"format", "type"} {
+		raw, ok := s.Extra[key]
+		if !ok {
+			continue
+		}
+		var hint string
+		if err := json.Unmarshal(raw, &hint); err != nil {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(hint)) {
+		case "html", "text/html":
+			return KindHTML
+		}
+	}
+	return ContentKindForPath(s.Link)
+}
+
 // LinkFormat returns "html", "md", or another extension for the story link.
 func (s Story) LinkFormat() string {
+	if s.ContentKind() == KindHTML {
+		return "html"
+	}
 	link := s.Link
 	if i := strings.IndexAny(link, "?#"); i >= 0 {
 		link = link[:i]
